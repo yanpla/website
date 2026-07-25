@@ -1,7 +1,6 @@
 export const SITE = {
   title: "yanpla",
-  description:
-    "yanpla's personal corner of the internet. Developer, gamer, maker of things.",
+  description: "yanpla's personal corner of the internet. Developer, gamer, maker of things.",
 } as const;
 
 export const GITHUB = {

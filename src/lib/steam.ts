@@ -21,16 +21,14 @@ export interface SteamStats {
   topGames: { name: string; hours: number; icon: string }[];
 }
 
-const steamFetch = <T,>(
+const steamFetch = <T>(
   iface: string,
   method: string,
   version: string,
   params: Record<string, string>,
 ): Promise<T> => {
   const query = new URLSearchParams({ key: STEAM_API_KEY ?? "", ...params });
-  return fetchJson<T>(
-    `https://api.steampowered.com/${iface}/${method}/${version}/?${query}`,
-  );
+  return fetchJson<T>(`https://api.steampowered.com/${iface}/${method}/${version}/?${query}`);
 };
 
 const fetchSteamStats = async (): Promise<SteamStats> => {

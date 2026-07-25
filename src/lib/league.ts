@@ -38,7 +38,7 @@ const { gameName, tagLine, platform, region } = RIOT;
 
 // Riot rate limits are tight (dev keys: 20/s, 100/2min), so honor
 // Retry-After on 429 instead of failing the whole section
-const riotFetch = async <T,>(url: string, retries = 2): Promise<T> => {
+const riotFetch = async <T>(url: string, retries = 2): Promise<T> => {
   const res = await fetch(url, {
     headers: { "X-Riot-Token": RIOT_API_KEY ?? "" },
   });
@@ -57,24 +57,23 @@ const fetchLeagueStats = async (): Promise<LeagueStats> => {
   );
 
   // Champion names/icons come from the public Data Dragon CDN (no key needed)
-  const [versions, summoner, entries, masteries, arenaMatchIds] =
-    await Promise.all([
-      riotFetch<string[]>("https://ddragon.leagueoflegends.com/api/versions.json"),
-      riotFetch<{ summonerLevel: number }>(
-        `https://${platform}.api.riotgames.com/lol/summoner/v4/summoners/by-puuid/${puuid}`,
-      ),
-      riotFetch<RankedEntry[]>(
-        `https://${platform}.api.riotgames.com/lol/league/v4/entries/by-puuid/${puuid}`,
-      ),
-      riotFetch<ChampionMastery[]>(
-        `https://${platform}.api.riotgames.com/lol/champion-mastery/v4/champion-masteries/by-puuid/${puuid}/top?count=3`,
-      ),
-      // Arena rating isn't in the public API; stats are aggregated from the
-      // last 20 Arena matches (queue 1740) instead
-      riotFetch<string[]>(
-        `https://${region}.api.riotgames.com/lol/match/v5/matches/by-puuid/${puuid}/ids?queue=1740&count=20`,
-      ),
-    ]);
+  const [versions, summoner, entries, masteries, arenaMatchIds] = await Promise.all([
+    riotFetch<string[]>("https://ddragon.leagueoflegends.com/api/versions.json"),
+    riotFetch<{ summonerLevel: number }>(
+      `https://${platform}.api.riotgames.com/lol/summoner/v4/summoners/by-puuid/${puuid}`,
+    ),
+    riotFetch<RankedEntry[]>(
+      `https://${platform}.api.riotgames.com/lol/league/v4/entries/by-puuid/${puuid}`,
+    ),
+    riotFetch<ChampionMastery[]>(
+      `https://${platform}.api.riotgames.com/lol/champion-mastery/v4/champion-masteries/by-puuid/${puuid}/top?count=3`,
+    ),
+    // Arena rating isn't in the public API; stats are aggregated from the
+    // last 20 Arena matches (queue 1740) instead
+    riotFetch<string[]>(
+      `https://${region}.api.riotgames.com/lol/match/v5/matches/by-puuid/${puuid}/ids?queue=1740&count=20`,
+    ),
+  ]);
 
   const arenaParticipants = (
     await Promise.all(
@@ -96,12 +95,8 @@ const fetchLeagueStats = async (): Promise<LeagueStats> => {
   const ddVersion = versions[0];
   const championData = await riotFetch<{
     data: Record<string, { key: string; name: string; id: string }>;
-  }>(
-    `https://ddragon.leagueoflegends.com/cdn/${ddVersion}/data/en_US/champion.json`,
-  );
-  const champById = new Map(
-    Object.values(championData.data).map((c) => [c.key, c]),
-  );
+  }>(`https://ddragon.leagueoflegends.com/cdn/${ddVersion}/data/en_US/champion.json`);
+  const champById = new Map(Object.values(championData.data).map((c) => [c.key, c]));
 
   const champIcon = (championId: number) => {
     const champ = champById.get(String(championId));
@@ -124,8 +119,7 @@ const fetchLeagueStats = async (): Promise<LeagueStats> => {
       games,
       firsts: arenaParticipants.filter((p) => p.placement === 1).length,
       top4: arenaParticipants.filter((p) => p.placement <= 4).length,
-      avgPlacement:
-        arenaParticipants.reduce((acc, p) => acc + p.placement, 0) / games,
+      avgPlacement: arenaParticipants.reduce((acc, p) => acc + p.placement, 0) / games,
       topChamps: Object.entries(byChamp)
         .sort(([, a], [, b]) => b - a)
         .slice(0, 3)

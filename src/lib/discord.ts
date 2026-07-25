@@ -1,12 +1,7 @@
 import { DISCORD } from "@/consts";
 import { fetchJson } from "@/lib/fetch";
 
-export type DiscordStatus =
-  | "online"
-  | "idle"
-  | "dnd"
-  | "offline"
-  | "streaming";
+export type DiscordStatus = "online" | "idle" | "dnd" | "offline" | "streaming";
 
 export interface DiscordPresence {
   status: DiscordStatus;

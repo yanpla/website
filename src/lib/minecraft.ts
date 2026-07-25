@@ -22,12 +22,14 @@ const fetchProfile = async (): Promise<MinecraftProfile> => {
   // The base64 "textures" property holds skin model and cape info
   const texturesProp = session.properties.find((p) => p.name === "textures");
   const textures = texturesProp
-    ? (JSON.parse(atob(texturesProp.value)) as {
-        textures: {
-          SKIN?: { metadata?: { model?: string } };
-          CAPE?: { url: string };
-        };
-      }).textures
+    ? (
+        JSON.parse(atob(texturesProp.value)) as {
+          textures: {
+            SKIN?: { metadata?: { model?: string } };
+            CAPE?: { url: string };
+          };
+        }
+      ).textures
     : {};
 
   return {

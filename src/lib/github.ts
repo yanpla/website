@@ -30,19 +30,13 @@ const ghHeaders = {
   Authorization: `Bearer ${GITHUB_TOKEN}`,
 };
 
-const ghJson = <T,>(url: string) => fetchJson<T>(url, { headers: ghHeaders });
+const ghJson = <T>(url: string) => fetchJson<T>(url, { headers: ghHeaders });
 
-export function getGithubProfileStats(): Promise<
-  CachedResult<GithubProfileStats>
-> {
+export function getGithubProfileStats(): Promise<CachedResult<GithubProfileStats>> {
   return cached("github-profile", ONE_HOUR, async () => {
     const [user, commits] = await Promise.all([
-      ghJson<{ public_repos: number }>(
-        `https://api.github.com/users/${username}`,
-      ),
-      ghJson<{ total_count: number }>(
-        `https://api.github.com/search/commits?q=author:${username}`,
-      ),
+      ghJson<{ public_repos: number }>(`https://api.github.com/users/${username}`),
+      ghJson<{ total_count: number }>(`https://api.github.com/search/commits?q=author:${username}`),
     ]);
     return {
       repoCount: user.public_repos || 0,
@@ -61,12 +55,8 @@ const fetchTopLanguages = async (): Promise<Language[]> => {
     : {};
 
   const repos = (
-    await ghJson<Repo[]>(
-      `https://api.github.com/users/${username}/repos?per_page=100&type=owner`,
-    )
-  ).filter(
-    (repo) => !repo.fork && !GITHUB.excludedRepos.includes(repo.name),
-  );
+    await ghJson<Repo[]>(`https://api.github.com/users/${username}/repos?per_page=100&type=owner`)
+  ).filter((repo) => !repo.fork && !GITHUB.excludedRepos.includes(repo.name));
 
   // Discover external repos (other users/orgs) via the public commit search,
   // collecting our commit SHAs per repo (date-ordered so sampling spans time)
@@ -94,10 +84,9 @@ const fetchTopLanguages = async (): Promise<Language[]> => {
 
   // Total commit count of a repo, read from the Link header's last page
   const fetchTotalCommits = async (fullName: string) => {
-    const res = await fetch(
-      `https://api.github.com/repos/${fullName}/commits?per_page=1`,
-      { headers: ghHeaders },
-    );
+    const res = await fetch(`https://api.github.com/repos/${fullName}/commits?per_page=1`, {
+      headers: ghHeaders,
+    });
     if (!res.ok) return null;
     const last = res.headers.get("link")?.match(/&page=(\d+)>; rel="last"/);
     return last ? parseInt(last[1], 10) : 1;
@@ -107,12 +96,37 @@ const fetchTopLanguages = async (): Promise<Language[]> => {
   // reflect what we actually wrote there, not the repo's current makeup
   // (e.g. commits to a codebase that was later rewritten in another language)
   const extToLang: Record<string, string> = {
-    rs: "Rust", svelte: "Svelte", vue: "Vue", ts: "TypeScript", tsx: "TypeScript",
-    js: "JavaScript", jsx: "JavaScript", mjs: "JavaScript", cs: "C#", py: "Python",
-    go: "Go", java: "Java", kt: "Kotlin", nix: "Nix", astro: "Astro",
-    css: "CSS", scss: "SCSS", html: "HTML", sh: "Shell", bash: "Shell",
-    c: "C", h: "C", cpp: "C++", hpp: "C++", rb: "Ruby", php: "PHP",
-    lua: "Lua", swift: "Swift", zig: "Zig", dart: "Dart", ex: "Elixir",
+    rs: "Rust",
+    svelte: "Svelte",
+    vue: "Vue",
+    ts: "TypeScript",
+    tsx: "TypeScript",
+    js: "JavaScript",
+    jsx: "JavaScript",
+    mjs: "JavaScript",
+    cs: "C#",
+    py: "Python",
+    go: "Go",
+    java: "Java",
+    kt: "Kotlin",
+    nix: "Nix",
+    astro: "Astro",
+    css: "CSS",
+    scss: "SCSS",
+    html: "HTML",
+    sh: "Shell",
+    bash: "Shell",
+    c: "C",
+    h: "C",
+    cpp: "C++",
+    hpp: "C++",
+    rb: "Ruby",
+    php: "PHP",
+    lua: "Lua",
+    swift: "Swift",
+    zig: "Zig",
+    dart: "Dart",
+    ex: "Elixir",
   };
   const skipFile =
     /(^|\/)(package-lock\.json|bun\.lockb?|Cargo\.lock|yarn\.lock|pnpm-lock\.yaml|flake\.lock)$/;
@@ -128,10 +142,9 @@ const fetchTopLanguages = async (): Promise<Language[]> => {
     for (let i = 0; i < shas.length; i += BATCH_SIZE) {
       await Promise.all(
         shas.slice(i, i + BATCH_SIZE).map(async (sha) => {
-          const res = await fetch(
-            `https://api.github.com/repos/${fullName}/commits/${sha}`,
-            { headers: ghHeaders },
-          );
+          const res = await fetch(`https://api.github.com/repos/${fullName}/commits/${sha}`, {
+            headers: ghHeaders,
+          });
           if (!res.ok) return;
           const { files } = (await res.json()) as {
             files?: { filename: string; additions: number }[];
@@ -149,15 +162,11 @@ const fetchTopLanguages = async (): Promise<Language[]> => {
   };
 
   const [ownedLangs, externalLangs] = await Promise.all([
-    Promise.all(
-      repos.map((repo) => ghJson<Record<string, number>>(repo.languages_url)),
-    ),
+    Promise.all(repos.map((repo) => ghJson<Record<string, number>>(repo.languages_url))),
     Promise.all(
       Object.entries(externalShas).map(async ([fullName, shas]) => {
         const [langs, total, mix] = await Promise.all([
-          ghJson<Record<string, number>>(
-            `https://api.github.com/repos/${fullName}/languages`,
-          ),
+          ghJson<Record<string, number>>(`https://api.github.com/repos/${fullName}/languages`),
           fetchTotalCommits(fullName),
           sampleLanguageMix(fullName, shas),
         ]);
@@ -172,24 +181,22 @@ const fetchTopLanguages = async (): Promise<Language[]> => {
         const distTotal = mixTotal > 0 ? mixTotal : budget / (share || 1);
         if (!distTotal) return {};
         return Object.fromEntries(
-          Object.entries(distribution).map(([name, size]) => [
-            name,
-            (size / distTotal) * budget,
-          ]),
+          Object.entries(distribution).map(([name, size]) => [name, (size / distTotal) * budget]),
         );
       }),
     ),
   ]);
 
-  const langMap = [...ownedLangs, ...externalLangs].reduce<
-    Record<string, Language>
-  >((acc, langs) => {
-    for (const [name, size] of Object.entries(langs)) {
-      acc[name] ??= { name, color: colors[name]?.color ?? "#8b8b8b", size: 0 };
-      acc[name].size += size;
-    }
-    return acc;
-  }, {});
+  const langMap = [...ownedLangs, ...externalLangs].reduce<Record<string, Language>>(
+    (acc, langs) => {
+      for (const [name, size] of Object.entries(langs)) {
+        acc[name] ??= { name, color: colors[name]?.color ?? "#8b8b8b", size: 0 };
+        acc[name].size += size;
+      }
+      return acc;
+    },
+    {},
+  );
 
   return Object.values(langMap)
     .sort((a, b) => b.size - a.size)
