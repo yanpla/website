@@ -45,14 +45,29 @@ export function getGithubProfileStats(): Promise<CachedResult<GithubProfileStats
   });
 }
 
+// languages.yml has unindented `Name:` keys with an indented `color: "#rrggbb"`
+// field, so a line scan is enough without pulling in a YAML parser
+const parseLinguistColors = (yaml: string) => {
+  const colors: Record<string, string> = {};
+  let current: string | null = null;
+  for (const line of yaml.split("\n")) {
+    const key = line.match(/^([^\s#-][^:]*):\s*$/);
+    if (key) {
+      current = key[1];
+      continue;
+    }
+    const color = line.match(/^\s+color:\s*["']?(#[0-9a-fA-F]{6})/);
+    if (color && current) colors[current] = color[1];
+  }
+  return colors;
+};
+
 const fetchTopLanguages = async (): Promise<Language[]> => {
-  // Colors come from GitHub's public linguist data
+  // Colors come straight from GitHub Linguist, the source github.com uses
   const colorsResponse = await fetch(
-    "https://raw.githubusercontent.com/IonicaBizau/github-colors/refs/heads/master/lib/colors.json",
+    "https://raw.githubusercontent.com/github-linguist/linguist/main/lib/linguist/languages.yml",
   );
-  const colors: Record<string, { color: string | null }> = colorsResponse.ok
-    ? await colorsResponse.json()
-    : {};
+  const colors = colorsResponse.ok ? parseLinguistColors(await colorsResponse.text()) : {};
 
   const repos = (
     await ghJson<Repo[]>(`https://api.github.com/users/${username}/repos?per_page=100&type=owner`)
@@ -190,7 +205,7 @@ const fetchTopLanguages = async (): Promise<Language[]> => {
   const langMap = [...ownedLangs, ...externalLangs].reduce<Record<string, Language>>(
     (acc, langs) => {
       for (const [name, size] of Object.entries(langs)) {
-        acc[name] ??= { name, color: colors[name]?.color ?? "#8b8b8b", size: 0 };
+        acc[name] ??= { name, color: colors[name] ?? "#8b8b8b", size: 0 };
         acc[name].size += size;
       }
       return acc;
