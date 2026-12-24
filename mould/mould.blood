@@ -17,19 +17,23 @@ const FIELDS: u64 = 4
 const EXPLORERS: u64 = 4
 /// One agent in this many, per step, dies and is reborn on food. Lifetimes must be powers of two.
 const FEEDER_LIFE: u32 = 128
-/// Where it is this packed, feeders die sooner, so tissue moves on to letters that lack it.
+/// Where it is this packed, feeders live an eighth as long (a shift by 3), so tissue moves on to
+/// letters that lack it.
 const PACKED: f32 = 4.0
-const PACKED_LIFE: u32 = 16
+const PACKED_HASTE: u32 = 3
 const EXPLORER_LIFE: u32 = 64
 
-/// How far ahead an agent smells, in cells.
-const REACH: f32 = 5.0
-/// Cosine and sine of the angle between its three antennae (24 degrees).
-const ANTENNA_COS: f32 = 0.9135
-const ANTENNA_SIN: f32 = 0.4067
+/// An agent smells in four places, given here in cells along and across its heading: 5 cells ahead,
+/// the same but 24 degrees to the left, or to the right, and right where it is.
+const ALONG: [f32; 4] = [5.0, 4.5677, 4.5677, 0.0]
+const ACROSS: [f32; 4] = [0.0, -2.0337, 2.0337, 0.0]
 /// Cosine and sine of how sharply it turns (34 degrees).
 const TURN_COS: f32 = 0.8290
 const TURN_SIN: f32 = 0.5592
+/// The turn to make, looked up by whether it smells better on the left (1), on the right (2), and by
+/// a coin toss (4). A lookup, because no processor can predict these branches.
+const TURNS_COS: [f32; 8] = [1.0, 0.8290, 0.8290, 0.8290, 1.0, 0.8290, 0.8290, 0.8290]
+const TURNS_SIN: [f32; 8] = [0.0, -0.5592, 0.5592, -0.5592, 0.0, -0.5592, 0.5592, 0.5592]
 
 /// Trail beyond this is a crowd, and smells worse the fuller it gets. Without it, a few fat veins
 /// swallow all the others.
@@ -42,6 +46,15 @@ const EDIBLE: f32 = 0.5
 /// How much of the dropped food is left after each step.
 const EATEN: f32 = 0.9955
 
+/// Converting floats to integers is slow in WebAssembly, and there are over a million a step. But a
+/// float this big has no room for a fraction, so adding it rounds; and `INDEXER` plus a whole number
+/// holds that number in its lowest 23 bits.
+const ROUNDER: f32 = 12582912.0
+const INDEXER: f32 = 8388608.0
+
+@inline
+priv fn index(cell: f32) -> u64 { (cell.to_bits() & 0x7f_ffff).to_u64() }
+
 /// One step of xorshift32. Never returns 0 for a non-zero seed.
 @overflow(wrap)
 priv fn next_random(seed: u32) -> u32 {
@@ -53,6 +66,9 @@ priv fn next_random(seed: u32) -> u32 {
 /// A random number in 0..1.
 priv fn unit(random: u32) -> f32 { (random >> 8).to_f32() / 16777216.0 }
 
+@inline
+priv fn one_if(yes: bool) -> u32 { if yes { 1 } else { 0 } }
+
 @derive(Copy)
 priv struct Heading { x: f32, y: f32 }
 
@@ -62,20 +78,29 @@ priv fn turned(x: f32, y: f32, cos: f32, sin: f32) -> Heading {
 }
 
 @inline
-priv fn smell(trail: [f32], home: [f32], width: u64, height: u64, x: f32, y: f32, homesick: f32) -> f32 {
-    if x < 0.0 || y < 0.0 { return -1000.0 }
-    let column = x.to_u64()
-    let row = y.to_u64()
-    if column >= width || row >= height { return -1000.0 }
-    let cell = row * width + column
-    let strength = trail[cell]
-    let scent = if strength > CROWDED { CROWDED * 2.0 - strength } else { strength }
-    if homesick > 0.0 { scent - home[cell] * homesick } else { scent }
-}
+priv fn plus(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.add(a, b) }
+
+@inline
+priv fn minus(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.sub(a, b) }
+
+@inline
+priv fn times(a: simd<f32, 4>, b: f32) -> simd<f32, 4> { std.simd.f32x4.mul(a, std.simd.f32x4.splat(b)) }
+
+@inline
+priv fn lanes(cells: [f32], at: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(cells, at) }
 
 /// Moves every agent once, replacing the few that die, and returns the random state for next time.
 priv fn wander(mut agents: [f32], mut trail: [f32], food: [f32], home: [f32], width: u64, height: u64, deposit: f32, seed: u32) -> u32 {
     let random = seed
+    let along = std.simd.f32x4.from_array(ALONG)
+    let across = std.simd.f32x4.from_array(ACROSS)
+    let crowd = std.simd.f32x4.splat(CROWDED * 2.0)
+    let zero = std.simd.f32x4.splat(0.0)
+    let half = std.simd.f32x4.splat(0.5)
+    let whole = std.simd.f32x4.splat(ROUNDER)
+    let bits = std.simd.f32x4.splat(INDEXER)
+    let columns = std.simd.f32x4.splat(width.to_f32() - 1.0)
+    let rows = std.simd.f32x4.splat(height.to_f32() - 1.0)
     // `fade` can skip the last columns, so a trail left there would never evaporate
     let right = width.to_f32() - 5.0
     let bottom = height.to_f32() - 1.0
@@ -87,35 +112,48 @@ priv fn wander(mut agents: [f32], mut trail: [f32], food: [f32], home: [f32], wi
         let hy = agents[at + 3]
         random = next_random(random)
 
+        // Smell in all four places at once. Outside the dish it's awful.
+        let xs = plus(std.simd.f32x4.splat(x), minus(times(along, hx), times(across, hy)))
+        let ys = plus(std.simd.f32x4.splat(y), plus(times(across, hx), times(along, hy)))
+        let xs_in = std.simd.f32x4.min(std.simd.f32x4.max(xs, zero), columns)
+        let ys_in = std.simd.f32x4.min(std.simd.f32x4.max(ys, zero), rows)
+        let outside = plus(
+            std.simd.f32x4.max(minus(xs, xs_in), minus(xs_in, xs)),
+            std.simd.f32x4.max(minus(ys, ys_in), minus(ys_in, ys)),
+        )
+        let row = minus(plus(minus(ys_in, half), whole), whole)
+        let column = minus(plus(minus(xs_in, half), whole), whole)
+        let cells = plus(plus(times(row, width.to_f32()), column), bits)
+        let ahead = index(std.simd.f32x4.lane(cells, 0))
+        let left = index(std.simd.f32x4.lane(cells, 1))
+        let side = index(std.simd.f32x4.lane(cells, 2))
+        let here = index(std.simd.f32x4.lane(cells, 3))
+        let slime: [f32; 4] = [trail[ahead], trail[left], trail[side], trail[here]]
+        let strength = std.simd.f32x4.from_array(slime)
+        let scent = minus(std.simd.f32x4.min(strength, minus(crowd, strength)), times(outside, 1000.0))
+
         let explores = i % EXPLORERS == 0
-        let here = y.to_u64() * width + x.to_u64()
         let lost = !explores && food[here] <= EDIBLE
-        let homesick: f32 = if lost { HOMESICK } else { 0.0 }
-        let pace: f32 = if lost { HURRY } else { 1.0 }
-        let life = if explores { EXPLORER_LIFE } else if trail[here] > PACKED { PACKED_LIFE } else { FEEDER_LIFE }
+        if lost {
+            let far: [f32; 4] = [home[ahead], home[left], home[side], 0.0]
+            scent = minus(scent, times(std.simd.f32x4.from_array(far), HOMESICK))
+        }
         // Explorers also stumble now and then, which makes their threads curl
         let stumbles = explores && (random >> 20) & 7 == 0
-
-        let l = turned(hx, hy, ANTENNA_COS, -ANTENNA_SIN)
-        let r = turned(hx, hy, ANTENNA_COS, ANTENNA_SIN)
-        let ahead = smell(trail, home, width, height, x + hx * REACH, y + hy * REACH, homesick)
-        let left = smell(trail, home, width, height, x + l.x * REACH, y + l.y * REACH, homesick)
-        let side = smell(trail, home, width, height, x + r.x * REACH, y + r.y * REACH, homesick)
-
-        let either: f32 = if random & 1 == 0 { -TURN_SIN } else { TURN_SIN }
-        let turn: f32 = if stumbles { either }
-            else if ahead >= left && ahead >= side { 0.0 }
-            else if ahead < left && ahead < side { either }
-            else if left > side { -TURN_SIN }
-            else { TURN_SIN }
-        let heading = if turn == 0.0 { Heading { x: hx, y: hy } } else { turned(hx, hy, TURN_COS, turn) }
+        let front = std.simd.f32x4.lane(scent, 0)
+        let better = one_if(std.simd.f32x4.lane(scent, 1) > front) | (one_if(std.simd.f32x4.lane(scent, 2) > front) << 1)
+        let turn = (better | (one_if(stumbles) * 3) | ((random & 1) << 2)).to_u64()
+        let heading = turned(hx, hy, TURNS_COS[turn], TURNS_SIN[turn])
 
         // One Newton step keeps the heading a unit vector without a square root
         let fix = 1.5 - 0.5 * (heading.x * heading.x + heading.y * heading.y)
+        let pace: f32 = if lost { HURRY } else { 1.0 }
         let nx = x + heading.x * fix * pace
         let ny = y + heading.y * fix * pace
         let inside = nx >= 1.0 && ny >= 1.0 && nx < right && ny < bottom
-        let cell = if inside { ny.to_u64() * width + nx.to_u64() } else { 0 }
+        let row_now = ny - 0.5 + ROUNDER - ROUNDER
+        let column_now = nx - 0.5 + ROUNDER - ROUNDER
+        let cell = if inside { index(row_now * width.to_f32() + column_now + INDEXER) } else { 0 }
         if inside && (explores || lost || food[cell] > EDIBLE) {
             agents[at] = nx
             agents[at + 1] = ny
@@ -129,6 +167,7 @@ priv fn wander(mut agents: [f32], mut trail: [f32], food: [f32], home: [f32], wi
             agents[at + 3] = away.y
         }
 
+        let life = if explores { EXPLORER_LIFE } else { FEEDER_LIFE >> (one_if(slime[3] > PACKED) * PACKED_HASTE) }
         if (explores && !inside) || (random >> 3) & (life - 1) == 0 {
             random = next_random(random)
             let birth = random.to_u64() % food.len()
@@ -141,20 +180,13 @@ priv fn wander(mut agents: [f32], mut trail: [f32], food: [f32], home: [f32], wi
     random
 }
 
-@inline
-priv fn plus(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.add(a, b) }
-
-@inline
-priv fn times(a: simd<f32, 4>, b: f32) -> simd<f32, 4> { std.simd.f32x4.mul(a, std.simd.f32x4.splat(b)) }
-
-@inline
-priv fn lanes(cells: [f32], at: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(cells, at) }
-
 /// Spreads the trail into its neighbours and lets a little of it evaporate, four cells at a time.
 /// The outermost ring stays empty, and so do up to three columns on the right.
 ///
 /// It multiplies and adds separately: plain WebAssembly has no fused instruction, so `fma` is slow.
 priv fn fade(trail: [f32], mut out: [f32], width: u64, height: u64, keep: f32) {
+    let zero = std.simd.f32x4.splat(0.0)
+    let dry = std.simd.f32x4.splat(0.00001)
     for row in 1..height - 1 {
         let at = row * width + 1
         let end = row * width + width - 4
@@ -167,7 +199,8 @@ priv fn fade(trail: [f32], mut out: [f32], width: u64, height: u64, keep: f32) {
                 plus(lanes(trail, down - 1), lanes(trail, down + 1)),
             )
             let sum = plus(plus(times(lanes(trail, at), keep * 0.52), times(near, keep * 0.09)), times(corner, keep * 0.03))
-            std.simd.f32x4.store_slice(sum, mut out, at)
+            // Dries up completely in the end: fading forever leaves subnormal numbers, which are slow
+            std.simd.f32x4.store_slice(std.simd.f32x4.max(minus(sum, dry), zero), mut out, at)
             at += 4
         }
     }
@@ -204,6 +237,32 @@ priv fn survey(letters: [f32], mut home: [f32], width: u64, height: u64) {
             let straight = nearer(home[i + 1], home[i + width]) + 1.0
             let across = nearer(home[i + width - 1], home[i + width + 1]) + 1.4142
             home[i] = nearer(home[i], nearer(straight, across))
+        }
+    }
+}
+
+/// Redraws a trail in a dish of another size, where a cell at `p` moves to `p * stretch + (x, y)`.
+/// The rim is left empty, because it never fades.
+priv fn carry(from: [f32], mut to: [f32], from_width: u64, from_height: u64, width: u64, height: u64, stretch: f32, x: f32, y: f32) {
+    for cell in mut to { cell = 0.0 }
+    let right = from_width.to_f32() - 1.0
+    let bottom = from_height.to_f32() - 1.0
+    let step = 1.0 / stretch
+    for row in 1..height - 1 {
+        let v = (row.to_f32() + 0.5 - y) * step - 0.5
+        if v >= 0.0 && v < bottom {
+            let top = v.to_u64() * from_width
+            let down = v - v.floor()
+            for column in 1..width - 5 {
+                let u = (column.to_f32() + 0.5 - x) * step - 0.5
+                if u >= 0.0 && u < right {
+                    let at = top + u.to_u64()
+                    let along = u - u.floor()
+                    let above = from[at] + (from[at + 1] - from[at]) * along
+                    let below = from[at + from_width] + (from[at + from_width + 1] - from[at + from_width]) * along
+                    to[row * width + column] = above + (below - above) * down
+                }
+            }
         }
     }
 }
@@ -253,6 +312,12 @@ pub fn mould_survey(letters: [f32], mut home: [f32], width: u32, height: u32) {
     survey(letters, mut home, width.to_u64(), height.to_u64())
 }
 
+/// Takes the trail along to a dish of another size.
+@export("mould_carry")
+pub fn mould_carry(from: [f32], mut to: [f32], from_width: u32, from_height: u32, width: u32, height: u32, stretch: f32, x: f32, y: f32) {
+    carry(from, mut to, from_width.to_u64(), from_height.to_u64(), width.to_u64(), height.to_u64(), stretch, x, y)
+}
+
 /// One tick: `trail` is read and marked, then the faded result lands in `out`.
 @export("mould_step")
 pub fn mould_step(mut agents: [f32], mut trail: [f32], mut out: [f32], letters: [f32], mut food: [f32], home: [f32], width: u32, height: u32, deposit: f32, keep: f32, seed: u32) -> u32 {
@@ -287,6 +352,7 @@ pub fn root(flag: u32) -> u32 {
         let food: [f32; 64] = [0.0; 64]
         let home: [f32; 64] = [0.0; 64]
         mould_survey(letters, mut home, 8, 8)
+        mould_carry(trail, mut out, 8, 8, 8, 8, 1.0, 0.0, 0.0)
         let _ = mould_step(mut agents, mut trail, mut out, letters, mut food, home, 8, 8, 1.0, 0.9, 1)
         mould_feed(mut food, 8, 8, 1.0, 1.0, 2.0, 1.0)
         let _ = mould_startle(mut agents, 8, 8, 1.0, 1.0, 2.0, 1)

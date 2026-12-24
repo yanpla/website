@@ -3,7 +3,9 @@ import Layout from "@/layouts/Layout.astro";
 ---
 
 <Layout>
-  <canvas id="dish" aria-hidden="true"></canvas>
+  <div id="dish" aria-hidden="true">
+    <canvas></canvas>
+  </div>
   <main>
     <h1>yanpla</h1>
     <nav>
@@ -25,7 +27,7 @@ import Layout from "@/layouts/Layout.astro";
 
   // The mould spells the name itself; the heading only shows where it can't grow
   const heading = document.querySelector("h1")!;
-  startDish(document.querySelector<HTMLCanvasElement>("#dish")!)
+  startDish(document.querySelector<HTMLElement>("#dish")!)
     .catch((error) => {
       console.warn(error);
       return false;

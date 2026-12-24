@@ -1,102 +1,139 @@
-import { loadMould } from "./mould";
+import { layOut, sameSize, type Layout } from "./layout";
 import { createRenderer } from "./render";
+import type { Frame, Request } from "./worker";
 
-/** CSS pixels per simulated cell on small screens; big ones use bigger cells to stay smooth. */
-const CELL = 1.5;
-const MAX_CELLS = 460_000;
+/** The mould lives at this pace, however fast the display is. */
 const STEP = 1000 / 60;
-/** Steps for people who prefer no motion: enough to grow, at a pace that keeps the page usable. */
+/** Steps to grow in one go for people who prefer no motion. */
 const GROWN = 420;
-const STEPS_PER_FRAME = 3;
-/** In CSS pixels. */
-const MEAL_SIZE = 9;
-const SCARE_SIZE = 170;
 
-/** Grows the name in a canvas. Resolves to false if this browser can't. */
-export async function startDish(canvas: HTMLCanvasElement) {
-  let render = createRenderer(canvas);
-  if (!render) return false;
-  const mould = await loadMould();
+/**
+ * Grows the name in an element. Resolves to false if this browser can't.
+ *
+ * The simulation runs in a worker, one step ahead. This side only blends from each step to the next,
+ * so it draws as often as the display refreshes, and a resize never has to wait for the mould.
+ */
+export async function startDish(dish: HTMLElement) {
+  const canvas = dish.querySelector("canvas")!;
+  let renderer = createRenderer(canvas);
+  if (!renderer) return false;
 
+  const worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
   const still = matchMedia("(prefers-reduced-motion: reduce)");
   const dark = matchMedia("(prefers-color-scheme: dark)");
-  let scale = 1; // cells per CSS pixel
-  let frame = 0;
+  let layout: Layout;
+  let width = 0;
+  let height = 0;
+  let density = 0;
+  let waiting = false;
+  let next: Frame | undefined;
+  let meals: number[] = [];
+  let scares: number[] = [];
+  let animation = 0;
   let last = 0;
-  let owed = 0;
-  let growth = 0;
+  /** How far we are from the previous step (0) to the latest one (1). */
+  let phase = 1;
 
-  const draw = () => render?.(mould.trail, mould.width, mould.height, dark.matches);
+  /** Asks for the next step. Passing back the buffer of an old one saves allocating another. */
+  function request(trail?: Request["trail"]) {
+    const steps = still.matches ? GROWN : 1;
+    const message: Request = { layout, steps, meals, scares, trail };
+    worker.postMessage(message, trail ? [trail.buffer] : []);
+    waiting = true;
+    meals = [];
+    scares = [];
+  }
 
+  const draw = () => renderer?.draw(layout, phase, dark.matches);
+
+  /** Notices when the dish or the pixel density changed. */
   function fit() {
-    const { clientWidth, clientHeight } = canvas;
-    if (!clientWidth || !clientHeight) return;
+    const { clientWidth, clientHeight } = dish;
     const ratio = Math.min(devicePixelRatio, 2);
-    canvas.width = Math.round(clientWidth * ratio);
-    canvas.height = Math.round(clientHeight * ratio);
-
-    const before = scale;
-    scale = Math.min(1 / CELL, Math.sqrt(MAX_CELLS / (clientWidth * clientHeight)));
-    const width = Math.round(clientWidth * scale);
-    const height = Math.round(clientHeight * scale);
-    if (width !== mould.width || height !== mould.height) {
-      mould.reshape(width, height, scale / before);
-      growth = 0;
-      if (still.matches) update();
-    }
-    draw();
+    if (clientWidth === width && clientHeight === height && ratio === density) return false;
+    [width, height, density] = [clientWidth, clientHeight, ratio];
+    layout = layOut(Math.max(1, width), Math.max(1, height));
+    renderer?.resize(width, height, density);
+    return true;
   }
 
   function tick(now: number) {
-    frame = requestAnimationFrame(tick);
-    // Slow devices grow slower rather than falling behind
-    owed = Math.min(owed + now - last, STEP * 1.5);
+    animation = requestAnimationFrame(tick);
+    fit();
+    phase += Math.max(0, now - last) / STEP;
     last = now;
-    if (owed < STEP * 0.9) return;
-    owed = Math.max(0, owed - STEP);
-    mould.step();
+    if (phase >= 1 && next) {
+      renderer?.add(next);
+      request(next.trail);
+      next = undefined;
+      phase -= 1;
+    }
+    // Slow devices grow slower rather than falling behind
+    phase = Math.min(phase, 1);
     draw();
   }
 
-  /** Grows out of sight, then shows the result once. */
-  function growStill() {
-    for (let i = 0; i < STEPS_PER_FRAME; i++) mould.step();
-    growth += STEPS_PER_FRAME;
-    if (growth < GROWN) frame = requestAnimationFrame(growStill);
-    else draw();
+  function receive(frame: Frame) {
+    waiting = false;
+    if (!still.matches) {
+      next = frame;
+      return;
+    }
+    renderer?.add(frame);
+    phase = 1;
+    draw();
+    if (!sameSize(frame.layout, layout)) request(frame.trail);
   }
 
   function update() {
-    cancelAnimationFrame(frame);
-    if (still.matches) frame = requestAnimationFrame(growStill);
-    else if (!document.hidden) {
+    cancelAnimationFrame(animation);
+    if (still.matches) {
+      if (!waiting) request(next?.trail);
+      next = undefined;
+    } else {
+      if (!waiting && !next) request();
       last = performance.now();
-      frame = requestAnimationFrame(tick);
+      animation = requestAnimationFrame(tick);
     }
   }
 
-  new ResizeObserver(fit).observe(canvas);
   fit();
-  update();
+  draw();
+  request();
+  await new Promise<void>((resolve, reject) => {
+    worker.addEventListener("error", reject, { once: true });
+    worker.addEventListener("message", ({ data }: MessageEvent<Frame>) => {
+      receive(data);
+      resolve();
+    });
+  });
+  if (!still.matches) update();
+
   still.addEventListener("change", update);
+  // While it moves, every frame checks these anyway
   dark.addEventListener("change", draw);
-  document.addEventListener("visibilitychange", update);
+  new ResizeObserver(() => {
+    if (!still.matches || !fit()) return;
+    draw();
+    if (!waiting) request();
+  }).observe(dish);
   canvas.addEventListener("webglcontextlost", (event) => event.preventDefault());
   canvas.addEventListener("webglcontextrestored", () => {
-    render = createRenderer(canvas);
-    draw();
+    renderer = createRenderer(canvas);
+    renderer?.resize(width, height, density);
+    update();
   });
 
   // The pointer leaves food behind, which the mould finds; a press scares everything nearby
   addEventListener("pointermove", (event) => {
     if (still.matches) return;
     for (const { clientX, clientY } of event.getCoalescedEvents?.() ?? [event]) {
-      mould.feed(clientX * scale, clientY * scale, MEAL_SIZE * scale);
+      meals.push(clientX, clientY);
     }
   });
   addEventListener("pointerdown", ({ target, clientX, clientY }) => {
     if (still.matches || (target as Element).closest("a")) return;
-    mould.startle(clientX * scale, clientY * scale, SCARE_SIZE * scale);
+    scares.push(clientX, clientY);
   });
   return true;
 }

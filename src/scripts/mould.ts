@@ -1,5 +1,5 @@
 import wasm from "@/assets/mould.wasm?url";
-import { drawWord, type Placement } from "./word";
+import { carry, drawWord, sameSize, type Layout } from "./layout";
 
 /** A Blood slice crosses into the module as a pointer and a length. */
 type Slice = [pointer: number, length: number];
@@ -10,6 +10,19 @@ interface Exports {
   blood_alloc(bytes: number, align: number): number;
   blood_free(pointer: number, bytes: number): void;
   mould_survey(...args: [...letters: Slice, ...home: Slice, width: number, height: number]): void;
+  mould_carry(
+    ...args: [
+      ...from: Slice,
+      ...to: Slice,
+      fromWidth: number,
+      fromHeight: number,
+      width: number,
+      height: number,
+      stretch: number,
+      x: number,
+      y: number,
+    ]
+  ): void;
   mould_step(
     ...args: [
       ...agents: Slice,
@@ -55,8 +68,6 @@ const KEEP = 0.88;
 /** Agents per cell of food. A quarter explore; the rest almost fill the letters. */
 const POPULATION = 1.12;
 const SPORES = 28;
-/** How far tissue is carried along when its letter moves; it crawls the rest of the way itself. */
-const CARRY = 0.85;
 /** How strong dropped food starts out, where 0.5 is no longer edible. */
 const MEAL = 2.5;
 
@@ -66,96 +77,94 @@ export async function loadMould() {
 }
 
 export class Mould {
-  width = 0;
-  height = 0;
+  #layout: Layout | undefined;
   #agents: Slice = [0, 0];
   #trail: Slice = [0, 0];
   #out: Slice = [0, 0];
   #letters: Slice = [0, 0];
   #food: Slice = [0, 0];
   #home: Slice = [0, 0];
-  #placement: Placement | null = null;
+  /** How many `f32`s are allocated at each pointer, which can be more than are in use. */
+  #room = new Map<number, number>();
+  #canvas = new OffscreenCanvas(1, 1).getContext("2d", { willReadFrequently: true })!;
   #seed = (Math.random() * 0xffffffff) | 1;
 
   constructor(readonly wasm: Exports) {}
 
-  /**
-   * Gives the mould a dish of another size, with the letters laid out to fit. Whatever grew in the
-   * old one is carried most of the way with its letters. If the lines break differently it isn't:
-   * then it stays where it was, magnified by `zoom`, and has to find its own way.
-   */
-  reshape(width: number, height: number, zoom: number) {
+  /** Gives the mould another dish, taking along whatever grew in the old one. */
+  reshape(layout: Layout) {
+    const old = this.#layout;
+    if (old && sameSize(old, layout)) return;
+    const { width, height } = layout;
+    this.#layout = layout;
     const cells = width * height;
-    const oldAgents = this.#view(this.#agents).slice();
-    const oldTrail = this.#view(this.#trail).slice();
-    const [oldWidth, oldHeight, old] = [this.width, this.height, this.#placement];
-    this.width = width;
-    this.height = height;
 
-    this.#trail = this.#resize(this.#trail, cells);
     this.#out = this.#resize(this.#out, cells);
+    if (old) {
+      const { stretch, x, y } = carry(old, layout);
+      const sizes = [old.width, old.height, width, height] as const;
+      this.wasm.mould_carry(...this.#trail, ...this.#out, ...sizes, stretch, x, y);
+      [this.#trail, this.#out] = [this.#out, this.#trail];
+      this.#out = this.#resize(this.#out, cells);
+    } else {
+      this.#trail = this.#resize(this.#trail, cells);
+      this.#view(this.#trail).fill(0);
+    }
+    // Nothing ever writes to the rim, so it has to start out empty
+    this.#view(this.#out).fill(0);
+
     this.#letters = this.#resize(this.#letters, cells);
     this.#food = this.#resize(this.#food, cells);
     this.#home = this.#resize(this.#home, cells);
-
-    const context = new OffscreenCanvas(width, height).getContext("2d")!;
-    const placement = drawWord(context, width, height);
-    this.#placement = placement;
-    const { data } = context.getImageData(0, 0, width, height);
+    this.#canvas.canvas.width = width;
+    this.#canvas.canvas.height = height;
+    drawWord(this.#canvas, layout);
+    const { data } = this.#canvas.getImageData(0, 0, width, height);
     const letters = this.#view(this.#letters);
-    const edible: number[] = [];
+    let edible = 0;
     for (let i = 0; i < cells; i++) {
       letters[i] = data[i * 4 + 3] / 255;
-      if (letters[i] > 0.5) edible.push(i);
+      if (letters[i] > 0.5) edible++;
     }
     this.#view(this.#food).set(letters);
     this.wasm.mould_survey(...this.#letters, ...this.#home, width, height);
 
-    const trail = this.#view(this.#trail);
-    trail.fill(0);
-    this.#view(this.#out).fill(0);
-    const carry = old?.lines === placement.lines ? CARRY : 0;
-    const stretch = mix(zoom, old ? placement.scale / old.scale : 1, carry);
-    const shiftX = old ? carry * (placement.x - (old.x * placement.scale) / old.scale) : 0;
-    const shiftY = old ? carry * (placement.y - (old.y * placement.scale) / old.scale) : 0;
-    // Stay off the rim, which never fades
-    if (old) {
-      for (let y = 1; y < height - 1; y++) {
-        const row = Math.floor((y - shiftY) / stretch);
-        if (row < 0 || row >= oldHeight) continue;
-        for (let x = 1; x < width - 5; x++) {
-          const column = Math.floor((x - shiftX) / stretch);
-          if (column < 0 || column >= oldWidth) continue;
-          trail[y * width + x] = oldTrail[row * oldWidth + column];
-        }
-      }
-    }
+    const count = Math.round(edible * POPULATION);
+    if (old) this.#move(old, layout, count);
+    else this.#sow(letters, count);
+  }
 
-    const count = Math.round(edible.length * POPULATION);
+  /** Starts `count` agents off from a few random places in the letters. */
+  #sow(letters: Float32Array, count: number) {
+    const { width } = this.#layout!;
+    const spores = Array.from({ length: SPORES }, () => {
+      let cell = 0;
+      while (letters[cell] <= 0.5) cell = Math.floor(Math.random() * letters.length);
+      return [(cell % width) + 0.5, Math.floor(cell / width) + 0.5];
+    });
     this.#agents = this.#resize(this.#agents, count * FIELDS);
     const agents = this.#view(this.#agents);
-    if (oldAgents.length) {
-      // Too few and some divide, too many and some are left behind
-      const survivors = oldAgents.length / FIELDS;
-      const stride = Math.max(1, survivors / count);
-      for (let i = 0; i < count; i++) {
-        const from = (Math.floor(i * stride) % survivors) * FIELDS;
-        const [x, y, hx, hy] = oldAgents.subarray(from, from + FIELDS);
-        const place = [
-          clamp(x * stretch + shiftX, 1, width - 6),
-          clamp(y * stretch + shiftY, 1, height - 2),
-        ];
-        agents.set([...place, hx, hy], i * FIELDS);
-      }
-    } else {
-      const spores = Array.from({ length: SPORES }, () => {
-        const cell = edible[Math.floor(Math.random() * edible.length)];
-        return [(cell % width) + 0.5, Math.floor(cell / width) + 0.5];
-      });
-      for (let i = 0; i < count; i++) {
-        const angle = Math.random() * Math.PI * 2;
-        agents.set([...spores[i % SPORES], Math.cos(angle), Math.sin(angle)], i * FIELDS);
-      }
+    for (let i = 0; i < count; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      agents.set([...spores[i % SPORES], Math.cos(angle), Math.sin(angle)], i * FIELDS);
+    }
+  }
+
+  /** Takes the agents along to a new dish, where some divide or die until there are `count`. */
+  #move(from: Layout, to: Layout, count: number) {
+    const survivors = this.#agents[1] / FIELDS;
+    this.#agents = this.#resize(this.#agents, count * FIELDS);
+    const agents = this.#view(this.#agents);
+    for (let i = survivors; i < count; i++) {
+      // Agents behave according to their index, so a newcomer takes after one with the same role
+      const parent = Math.floor(Math.random() * (survivors >> 2)) * 4 + (i % 4);
+      agents.copyWithin(i * FIELDS, parent * FIELDS, (parent + 1) * FIELDS);
+    }
+    const { stretch, x, y } = carry(from, to);
+    const [right, bottom] = [to.width - 6, to.height - 2];
+    for (let i = 0; i < agents.length; i += FIELDS) {
+      agents[i] = Math.min(right, Math.max(1, agents[i] * stretch + x));
+      agents[i + 1] = Math.min(bottom, Math.max(1, agents[i + 1] * stretch + y));
     }
   }
 
@@ -171,26 +180,39 @@ export class Mould {
       ...this.#letters,
       ...this.#food,
       ...this.#home,
-      ...([this.width, this.height, DEPOSIT, KEEP, this.#seed] as const),
+      ...this.#size,
+      DEPOSIT,
+      KEEP,
+      this.#seed,
     );
     [this.#trail, this.#out] = [this.#out, this.#trail];
   }
 
   feed(x: number, y: number, radius: number) {
-    this.wasm.mould_feed(...this.#food, this.width, this.height, x, y, radius, MEAL);
+    this.wasm.mould_feed(...this.#food, ...this.#size, x, y, radius, MEAL);
   }
 
   startle(x: number, y: number, radius: number) {
-    const { wasm, width, height } = this;
-    this.#seed = wasm.mould_startle(...this.#agents, width, height, x, y, radius, this.#seed);
+    this.#seed = this.wasm.mould_startle(...this.#agents, ...this.#size, x, y, radius, this.#seed);
   }
 
+  get #size(): [width: number, height: number] {
+    return [this.#layout!.width, this.#layout!.height];
+  }
+
+  /** Makes room for `wanted` values, keeping the ones already there. */
   #resize([pointer, length]: Slice, wanted: number): Slice {
-    if (length === wanted) return [pointer, length];
-    if (length) this.wasm.blood_free(pointer, length * 4);
-    const fresh = this.wasm.blood_alloc(wanted * 4, 16) >>> 0;
-    if (!fresh) throw new Error("Out of memory");
-    return [fresh, wanted];
+    const room = this.#room.get(pointer) ?? 0;
+    if (wanted <= room) return [pointer, wanted];
+    // Leave some to spare, so dragging a window larger doesn't allocate at every step
+    const fresh = Math.ceil(wanted * 1.3);
+    const target = this.wasm.blood_alloc(fresh * 4, 16) >>> 0;
+    if (!target) throw new Error("Out of memory");
+    this.#view([target, length]).set(this.#view([pointer, length]));
+    if (room) this.wasm.blood_free(pointer, room * 4);
+    this.#room.delete(pointer);
+    this.#room.set(target, fresh);
+    return [target, wanted];
   }
 
   /** Views go stale whenever the module's memory grows, so make a new one each time. */
@@ -198,6 +220,3 @@ export class Mould {
     return new Float32Array(this.wasm.memory.buffer, pointer, length);
   }
 }
-
-const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
-const mix = (a: number, b: number, t: number) => a + (b - a) * t;

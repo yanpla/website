@@ -88,3 +88,16 @@ test "fading spreads the trail without creating any" {
     assert total > 0.999 && total < 1.001
     assert out[45] > 0.0 && out[44] < 1.0
 }
+
+test "a trail survives moving to another dish" {
+    let from = Vec.filled<f32>(400, 0.0)
+    let to = Vec.filled<f32>(1600, 9.0)
+    from[10 * 20 + 10] = 1.0
+    mould_carry(from, mut to, 20, 20, 40, 40, 1.0, 5.0, 3.0)
+    assert to[13 * 40 + 15] == 1.0
+    assert to[0] == 0.0 && to[39 * 40 + 39] == 0.0
+    mould_carry(from, mut to, 20, 20, 40, 40, 2.0, 0.0, 0.0)
+    let total: f32 = 0.0
+    for x in to { total += x }
+    assert total > 3.99 && total < 4.01
+}

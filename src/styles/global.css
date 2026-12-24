@@ -36,6 +36,11 @@ body {
   width: 100%;
   /* Ignores the address bar, so scrolling on a phone never restarts the growth */
   height: 100lvh;
+  overflow: hidden;
+}
+
+#dish canvas {
+  display: block;
 }
 
 main {
