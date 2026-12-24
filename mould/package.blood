@@ -1,0 +1,9 @@
+/// The slime mould that grows into the name on the front page. No imports, no capabilities.
+Package {
+    name: "mould"
+    src: "."
+    entry: "mould.root"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["mould_*"] }
+}

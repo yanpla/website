@@ -45,7 +45,7 @@
           dontFixup = true;
           outputHashMode = "recursive";
           outputHashAlgo = "sha256";
-          outputHash = "sha256-e/dRh4P7cSzJiDM9Olqeu6PH2QvDJ9grcQDKe0uEl+g=";
+          outputHash = "sha256-twTWRO85dZWElnqcux73+4U6p8xugUeAp1sjV+o9ry4=";
         };
 
         website = pkgs.stdenv.mkDerivation {

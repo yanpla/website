@@ -1,0 +1,90 @@
+namespace mould
+
+// The first agent is always an explorer, so tests about feeders look at the second.
+
+priv fn grid(value: f32) -> Vec<f32> { Vec.filled<f32>(1600, value) }
+
+/// An 8 by 8 meal in the middle of a 40 by 40 dish.
+priv fn meal() -> Vec<f32> {
+    let letters = grid(0.0)
+    for row in 16..24u64 {
+        for column in 16..24u64 { letters[row * 40 + column] = 1.0 }
+    }
+    letters
+}
+
+priv fn on_meal(x: f32, y: f32) -> bool { x >= 16.0 && x < 24.0 && y >= 16.0 && y < 24.0 }
+
+test "a feeder turns towards a trail" {
+    let agents: Vec<f32> = [20.0, 20.0, 1.0, 0.0, 20.0, 20.0, 1.0, 0.0]
+    let trail = grid(0.0)
+    let out = grid(0.0)
+    let letters = grid(1.0)
+    let food = grid(1.0)
+    let home = grid(0.0)
+    for cell in 880..1600u64 { trail[cell] = 1.0 }
+    let _ = mould_step(mut agents, mut trail, mut out, letters, mut food, home, 40, 40, 1.0, 1.0, 7)
+    assert agents[7] > 0.5
+}
+
+test "a feeder stays on its food, and finds it again when lost" {
+    let agents: Vec<f32> = [20.0, 20.0, 1.0, 0.0, 4.0, 4.0, 0.0, 1.0]
+    let trail = grid(0.0)
+    let out = grid(0.0)
+    let letters = meal()
+    let food = meal()
+    let home = grid(0.0)
+    mould_survey(letters, mut home, 40, 40)
+    let state: u32 = 3
+    let arrived = false
+    for _ in 0..40u64 {
+        state = mould_step(mut agents, mut trail, mut out, letters, mut food, home, 40, 40, 0.1, 0.9, state)
+        if on_meal(agents[4], agents[5]) { arrived = true } else { assert !arrived }
+    }
+    assert arrived
+}
+
+test "the way home is measured in cells" {
+    let home = grid(0.0)
+    mould_survey(meal(), mut home, 40, 40)
+    assert home[20 * 40 + 20] == 0.0
+    assert home[20 * 40 + 30] == 7.0
+    assert home[20 * 40 + 10] == 6.0
+    assert home[30 * 40 + 20] == 7.0
+}
+
+test "dropped food is eaten, letters are not" {
+    let letters = meal()
+    let food = meal()
+    mould_feed(mut food, 40, 40, 5.0, 5.0, 3.0, 2.0)
+    assert food[5 * 40 + 5] == 2.0
+    for _ in 0..5u64 { digest(letters, mut food) }
+    assert food[5 * 40 + 5] < 2.0
+    assert food[20 * 40 + 20] == 1.0
+}
+
+test "agents never leave the dish" (seed: u64, mut random: std.Tape) {
+    let agents: Vec<f32> = [random.pick(25).to_f32() + 1.0, random.pick(30).to_f32() + 1.0, 0.6, 0.8]
+    let trail = Vec.filled<f32>(1024, 0.0)
+    let out = Vec.filled<f32>(1024, 0.0)
+    let letters = Vec.filled<f32>(1024, 0.0)
+    let food = Vec.filled<f32>(1024, 0.0)
+    let home = Vec.filled<f32>(1024, 0.0)
+    let state: u32 = 9
+    for _ in 0..60u64 {
+        state = mould_step(mut agents, mut trail, mut out, letters, mut food, home, 32, 32, 1.0, 0.9, state)
+        state = mould_startle(mut agents, 32, 32, 16.0, 16.0, 20.0, state)
+        assert agents[0] >= 1.0 && agents[0] < 32.0 && agents[1] >= 1.0 && agents[1] < 32.0
+    }
+}
+
+test "fading spreads the trail without creating any" {
+    let trail = Vec.filled<f32>(100, 0.0)
+    let out = Vec.filled<f32>(100, 0.0)
+    trail[44] = 1.0
+    fade(trail, mut out, 10, 10, 1.0)
+    let total: f32 = 0.0
+    for x in out { total += x }
+    assert total > 0.999 && total < 1.001
+    assert out[45] > 0.0 && out[44] < 1.0
+}

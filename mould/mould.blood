@@ -1,0 +1,295 @@
+/// A slime mould in the style of Jeff Jones (2010): simple agents that smell a trail, turn towards
+/// it, step forward and leave more of it behind. Nobody plans the veins; they just appear.
+///
+/// Three quarters of the agents are feeders, which live on food and crawl home when it moves away
+/// from under them. The rest explore, and draw the loose threads.
+///
+/// JavaScript owns every buffer. An agent is four `f32`s: x, y, and a unit heading. Everything else
+/// is a grid of `f32` cells:
+/// - `trail`: how much slime there is
+/// - `letters`: the food that is always there, 0 to 1
+/// - `food`: the letters plus whatever the visitor dropped, edible above 0.5
+/// - `home`: how far each cell is from the letters
+namespace mould
+
+const FIELDS: u64 = 4
+/// One agent in this many is an explorer.
+const EXPLORERS: u64 = 4
+/// One agent in this many, per step, dies and is reborn on food. Lifetimes must be powers of two.
+const FEEDER_LIFE: u32 = 128
+/// Where it is this packed, feeders die sooner, so tissue moves on to letters that lack it.
+const PACKED: f32 = 4.0
+const PACKED_LIFE: u32 = 16
+const EXPLORER_LIFE: u32 = 64
+
+/// How far ahead an agent smells, in cells.
+const REACH: f32 = 5.0
+/// Cosine and sine of the angle between its three antennae (24 degrees).
+const ANTENNA_COS: f32 = 0.9135
+const ANTENNA_SIN: f32 = 0.4067
+/// Cosine and sine of how sharply it turns (34 degrees).
+const TURN_COS: f32 = 0.8290
+const TURN_SIN: f32 = 0.5592
+
+/// Trail beyond this is a crowd, and smells worse the fuller it gets. Without it, a few fat veins
+/// swallow all the others.
+const CROWDED: f32 = 2.2
+/// How strongly a lost feeder prefers the way home over an existing trail, and how fast it goes.
+const HOMESICK: f32 = 0.7
+const HURRY: f32 = 2.4
+
+const EDIBLE: f32 = 0.5
+/// How much of the dropped food is left after each step.
+const EATEN: f32 = 0.9955
+
+/// One step of xorshift32. Never returns 0 for a non-zero seed.
+@overflow(wrap)
+priv fn next_random(seed: u32) -> u32 {
+    let x = seed ^ (seed << 13)
+    x = x ^ (x >> 17)
+    x ^ (x << 5)
+}
+
+/// A random number in 0..1.
+priv fn unit(random: u32) -> f32 { (random >> 8).to_f32() / 16777216.0 }
+
+@derive(Copy)
+priv struct Heading { x: f32, y: f32 }
+
+@inline
+priv fn turned(x: f32, y: f32, cos: f32, sin: f32) -> Heading {
+    Heading { x: x * cos - y * sin, y: x * sin + y * cos }
+}
+
+@inline
+priv fn smell(trail: [f32], home: [f32], width: u64, height: u64, x: f32, y: f32, homesick: f32) -> f32 {
+    if x < 0.0 || y < 0.0 { return -1000.0 }
+    let column = x.to_u64()
+    let row = y.to_u64()
+    if column >= width || row >= height { return -1000.0 }
+    let cell = row * width + column
+    let strength = trail[cell]
+    let scent = if strength > CROWDED { CROWDED * 2.0 - strength } else { strength }
+    if homesick > 0.0 { scent - home[cell] * homesick } else { scent }
+}
+
+/// Moves every agent once, replacing the few that die, and returns the random state for next time.
+priv fn wander(mut agents: [f32], mut trail: [f32], food: [f32], home: [f32], width: u64, height: u64, deposit: f32, seed: u32) -> u32 {
+    let random = seed
+    // `fade` can skip the last columns, so a trail left there would never evaporate
+    let right = width.to_f32() - 5.0
+    let bottom = height.to_f32() - 1.0
+    for i in 0..agents.len() / FIELDS {
+        let at = i * FIELDS
+        let x = agents[at]
+        let y = agents[at + 1]
+        let hx = agents[at + 2]
+        let hy = agents[at + 3]
+        random = next_random(random)
+
+        let explores = i % EXPLORERS == 0
+        let here = y.to_u64() * width + x.to_u64()
+        let lost = !explores && food[here] <= EDIBLE
+        let homesick: f32 = if lost { HOMESICK } else { 0.0 }
+        let pace: f32 = if lost { HURRY } else { 1.0 }
+        let life = if explores { EXPLORER_LIFE } else if trail[here] > PACKED { PACKED_LIFE } else { FEEDER_LIFE }
+        // Explorers also stumble now and then, which makes their threads curl
+        let stumbles = explores && (random >> 20) & 7 == 0
+
+        let l = turned(hx, hy, ANTENNA_COS, -ANTENNA_SIN)
+        let r = turned(hx, hy, ANTENNA_COS, ANTENNA_SIN)
+        let ahead = smell(trail, home, width, height, x + hx * REACH, y + hy * REACH, homesick)
+        let left = smell(trail, home, width, height, x + l.x * REACH, y + l.y * REACH, homesick)
+        let side = smell(trail, home, width, height, x + r.x * REACH, y + r.y * REACH, homesick)
+
+        let either: f32 = if random & 1 == 0 { -TURN_SIN } else { TURN_SIN }
+        let turn: f32 = if stumbles { either }
+            else if ahead >= left && ahead >= side { 0.0 }
+            else if ahead < left && ahead < side { either }
+            else if left > side { -TURN_SIN }
+            else { TURN_SIN }
+        let heading = if turn == 0.0 { Heading { x: hx, y: hy } } else { turned(hx, hy, TURN_COS, turn) }
+
+        // One Newton step keeps the heading a unit vector without a square root
+        let fix = 1.5 - 0.5 * (heading.x * heading.x + heading.y * heading.y)
+        let nx = x + heading.x * fix * pace
+        let ny = y + heading.y * fix * pace
+        let inside = nx >= 1.0 && ny >= 1.0 && nx < right && ny < bottom
+        let cell = if inside { ny.to_u64() * width + nx.to_u64() } else { 0 }
+        if inside && (explores || lost || food[cell] > EDIBLE) {
+            agents[at] = nx
+            agents[at + 1] = ny
+            agents[at + 2] = heading.x * fix
+            agents[at + 3] = heading.y * fix
+            trail[cell] = trail[cell] + deposit
+        } else {
+            // Feeders never walk off their food, and nobody leaves the dish: turn back, off course
+            let away = turned(-hx, -hy, TURN_COS, if random & 2 == 0 { TURN_SIN } else { -TURN_SIN })
+            agents[at + 2] = away.x
+            agents[at + 3] = away.y
+        }
+
+        if (explores && !inside) || (random >> 3) & (life - 1) == 0 {
+            random = next_random(random)
+            let birth = random.to_u64() % food.len()
+            if food[birth] > EDIBLE {
+                agents[at] = (birth % width).to_f32() + 0.5
+                agents[at + 1] = (birth / width).to_f32() + 0.5
+            }
+        }
+    }
+    random
+}
+
+@inline
+priv fn plus(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.add(a, b) }
+
+@inline
+priv fn times(a: simd<f32, 4>, b: f32) -> simd<f32, 4> { std.simd.f32x4.mul(a, std.simd.f32x4.splat(b)) }
+
+@inline
+priv fn lanes(cells: [f32], at: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(cells, at) }
+
+/// Spreads the trail into its neighbours and lets a little of it evaporate, four cells at a time.
+/// The outermost ring stays empty, and so do up to three columns on the right.
+///
+/// It multiplies and adds separately: plain WebAssembly has no fused instruction, so `fma` is slow.
+priv fn fade(trail: [f32], mut out: [f32], width: u64, height: u64, keep: f32) {
+    for row in 1..height - 1 {
+        let at = row * width + 1
+        let end = row * width + width - 4
+        while at < end {
+            let up = at - width
+            let down = at + width
+            let near = plus(plus(lanes(trail, up), lanes(trail, down)), plus(lanes(trail, at - 1), lanes(trail, at + 1)))
+            let corner = plus(
+                plus(lanes(trail, up - 1), lanes(trail, up + 1)),
+                plus(lanes(trail, down - 1), lanes(trail, down + 1)),
+            )
+            let sum = plus(plus(times(lanes(trail, at), keep * 0.52), times(near, keep * 0.09)), times(corner, keep * 0.03))
+            std.simd.f32x4.store_slice(sum, mut out, at)
+            at += 4
+        }
+    }
+}
+
+/// Dropped food disappears bit by bit; the letters never do.
+priv fn digest(letters: [f32], mut food: [f32]) {
+    let at: u64 = 0
+    while at + 4 <= food.len() {
+        let left = std.simd.f32x4.max(times(lanes(food, at), EATEN), lanes(letters, at))
+        std.simd.f32x4.store_slice(left, mut food, at)
+        at += 4
+    }
+}
+
+@inline
+priv fn nearer(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+
+/// Measures how far every cell is from the letters: a sweep down, then a sweep back up.
+priv fn survey(letters: [f32], mut home: [f32], width: u64, height: u64) {
+    for i in 0..letters.len() { home[i] = if letters[i] > EDIBLE { 0.0 } else { 100000.0 } }
+    for row in 1..height {
+        for column in 1..width - 1 {
+            let i = row * width + column
+            let straight = nearer(home[i - 1], home[i - width]) + 1.0
+            let across = nearer(home[i - width - 1], home[i - width + 1]) + 1.4142
+            home[i] = nearer(home[i], nearer(straight, across))
+        }
+    }
+    for back in 1..height {
+        let row = height - 1 - back
+        for along in 1..width - 1 {
+            let i = row * width + width - 1 - along
+            let straight = nearer(home[i + 1], home[i + width]) + 1.0
+            let across = nearer(home[i + width - 1], home[i + width + 1]) + 1.4142
+            home[i] = nearer(home[i], nearer(straight, across))
+        }
+    }
+}
+
+priv fn drop_food(mut food: [f32], width: u64, height: u64, x: f32, y: f32, radius: f32, amount: f32) {
+    let top = std.num.max(y - radius, 0.0).to_u64()
+    let left = std.num.max(x - radius, 0.0).to_u64()
+    let bottom = std.num.min((y + radius).to_u64() + 1, height)
+    let right = std.num.min((x + radius).to_u64() + 1, width)
+    for row in top..std.num.max(top, bottom) {
+        for column in left..std.num.max(left, right) {
+            let dx = column.to_f32() - x
+            let dy = row.to_f32() - y
+            if dx * dx + dy * dy < radius * radius {
+                let cell = row * width + column
+                if food[cell] < amount { food[cell] = amount }
+            }
+        }
+    }
+}
+
+priv fn startle(mut agents: [f32], width: u64, height: u64, x: f32, y: f32, radius: f32, seed: u32) -> u32 {
+    let random = seed
+    let right = width.to_f32() - 6.0
+    let bottom = height.to_f32() - 2.0
+    for i in 0..agents.len() / FIELDS {
+        let at = i * FIELDS
+        let dx = agents[at] - x
+        let dy = agents[at + 1] - y
+        let square = dx * dx + dy * dy
+        if square < radius * radius && square > 0.01 {
+            random = next_random(random)
+            let distance = square.sqrt()
+            let leap = (radius - distance) * (0.35 + unit(random) * 0.9)
+            agents[at] = std.num.clamp(agents[at] + dx / distance * leap, 1.0, right)
+            agents[at + 1] = std.num.clamp(agents[at + 1] + dy / distance * leap, 1.0, bottom)
+            agents[at + 2] = dx / distance
+            agents[at + 3] = dy / distance
+        }
+    }
+    random
+}
+
+/// Call this whenever the letters have moved.
+@export("mould_survey")
+pub fn mould_survey(letters: [f32], mut home: [f32], width: u32, height: u32) {
+    survey(letters, mut home, width.to_u64(), height.to_u64())
+}
+
+/// One tick: `trail` is read and marked, then the faded result lands in `out`.
+@export("mould_step")
+pub fn mould_step(mut agents: [f32], mut trail: [f32], mut out: [f32], letters: [f32], mut food: [f32], home: [f32], width: u32, height: u32, deposit: f32, keep: f32, seed: u32) -> u32 {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let random = wander(mut agents, mut trail, food, home, w, h, deposit, seed)
+    fade(trail, mut out, w, h, keep)
+    digest(letters, mut food)
+    random
+}
+
+/// Leaves something tasty at a point.
+@export("mould_feed")
+pub fn mould_feed(mut food: [f32], width: u32, height: u32, x: f32, y: f32, radius: f32, amount: f32) {
+    drop_food(mut food, width.to_u64(), height.to_u64(), x, y, radius, amount)
+}
+
+/// Sends every agent near a point running away from it.
+@export("mould_startle")
+pub fn mould_startle(mut agents: [f32], width: u32, height: u32, x: f32, y: f32, radius: f32, seed: u32) -> u32 {
+    startle(mut agents, width.to_u64(), height.to_u64(), x, y, radius, seed)
+}
+
+/// Keeps the exports alive: a module only contains what its entry reaches.
+@export("mould_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x6d6f_756c {
+        let agents: [f32; 4] = [1.0, 1.0, 1.0, 0.0]
+        let trail: [f32; 64] = [0.0; 64]
+        let out: [f32; 64] = [0.0; 64]
+        let letters: [f32; 64] = [0.0; 64]
+        let food: [f32; 64] = [0.0; 64]
+        let home: [f32; 64] = [0.0; 64]
+        mould_survey(letters, mut home, 8, 8)
+        let _ = mould_step(mut agents, mut trail, mut out, letters, mut food, home, 8, 8, 1.0, 0.9, 1)
+        mould_feed(mut food, 8, 8, 1.0, 1.0, 2.0, 1.0)
+        let _ = mould_startle(mut agents, 8, 8, 1.0, 1.0, 2.0, 1)
+    }
+    flag
+}
