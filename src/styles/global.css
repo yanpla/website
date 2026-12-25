@@ -65,12 +65,12 @@ h1.small {
 }
 
 /* Hidden until we know whether the mould will draw it */
-#dish ~ main h1 {
+#dish ~ main h1:not(.plain) {
   opacity: 0;
-}
-
-#dish ~ main h1.plain {
-  opacity: 1;
+  /* Or the unseen text would still give the mouse a text cursor and be selectable */
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 nav {
