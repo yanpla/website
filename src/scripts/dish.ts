@@ -1,11 +1,14 @@
-import { layOut, sameSize, type Layout } from "./layout";
+import { fromWord, layOut, sameSize, toWord, type Layout } from "./layout";
 import { createRenderer } from "./render";
+import { meetVisitors } from "./visitors";
 import type { Frame, Request } from "./worker";
 
 /** The mould lives at this pace, however fast the display is. */
 const STEP = 1000 / 60;
 /** Steps to grow in one go for people who prefer no motion. */
 const GROWN = 420;
+/** How far apart, in CSS pixels, the food is that other visitors get to see. A meal is wider. */
+const SPACING = 6;
 
 /**
  * Grows the name in an element. Resolves to false if this browser can't.
@@ -135,16 +138,35 @@ export async function startDish(dish: HTMLElement) {
   pageObserver.observe(dish);
   pageObserver.observe(document.body);
 
+  // What others do to their mould happens to this one too, at the same spot around the letters
+  const share = meetVisitors(still, (wordX, wordY, press) => {
+    const [x, y] = fromWord(layout, wordX, wordY);
+    // Their dish can reach further than this one
+    if (!(x >= 0 && y >= 0 && x < width && y < height)) return;
+    (press ? scares : meals).push(x, y);
+  });
+  let sharedX = -Infinity;
+  let sharedY = -Infinity;
+  function shareMeal(x: number, y: number) {
+    if (Math.hypot(x - sharedX, y - sharedY) < SPACING) return;
+    [sharedX, sharedY] = [x, y];
+    const [wordX, wordY] = toWord(layout, x, y);
+    share(wordX, wordY, false);
+  }
+
   // The pointer leaves food behind, which the mould finds; a press scares everything nearby
   addEventListener("pointermove", (event) => {
     if (still.matches) return;
     for (const { clientX, clientY } of event.getCoalescedEvents?.() ?? [event]) {
       meals.push(clientX, clientY);
+      shareMeal(clientX, clientY);
     }
   });
   addEventListener("pointerdown", ({ target, clientX, clientY }) => {
     if (still.matches || (target as Element).closest("a")) return;
     scares.push(clientX, clientY);
+    const [wordX, wordY] = toWord(layout, clientX, clientY);
+    share(wordX, wordY, true);
   });
   return true;
 }

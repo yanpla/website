@@ -1,9 +1,16 @@
 {
   "$schema": "https://unpkg.com/wrangler/config-schema.json",
   "name": "website",
+  "main": "server/index.ts",
   "compatibility_date": "2026-12-01",
   "assets": {
     "directory": "./dist",
+    "binding": "ASSETS",
     "not_found_handling": "404-page",
+    "run_worker_first": ["/dish"],
   },
+  "durable_objects": {
+    "bindings": [{ "name": "DISH", "class_name": "Dish" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Dish"] }],
 }

@@ -66,6 +66,36 @@ export function carry(from: Layout, to: Layout) {
   };
 }
 
+/** Where a line starts in the word, if that were written as a single line. */
+const startOf = (lines: string[], row: number) =>
+  lines.slice(0, row).reduce((sum, line) => sum + measure(line) + TRACKING, 0);
+
+/** How far down a line is from the middle of the word. */
+const dropOf = (lines: string[], row: number) => (row - (lines.length - 1) / 2) * LEADING;
+
+/**
+ * Describes a point, in CSS pixels, by where it is around the letters: in font units from the start
+ * and the middle of its line, as if the word were a single line. `fromWord` finds the same spot in
+ * any other dish, whatever its size and however its lines break.
+ */
+export function toWord({ lines, letters, scale, ...centre }: Layout, x: number, y: number) {
+  const across = (x * scale - centre.x) / letters;
+  const down = (y * scale - centre.y) / letters;
+  const nearest = Math.round(down / LEADING + (lines.length - 1) / 2);
+  const row = Math.min(lines.length - 1, Math.max(0, nearest));
+  return [across + measure(lines[row]) / 2 + startOf(lines, row), down - dropOf(lines, row)];
+}
+
+export function fromWord({ lines, letters, scale, ...centre }: Layout, x: number, y: number) {
+  const row = Math.max(
+    0,
+    lines.findLastIndex((_, row) => x >= startOf(lines, row)),
+  );
+  const across = x - startOf(lines, row) - measure(lines[row]) / 2;
+  const down = y + dropOf(lines, row);
+  return [(centre.x + across * letters) / scale, (centre.y + down * letters) / scale];
+}
+
 /** Fills the name into a canvas the size of the dish. */
 export function drawWord(context: OffscreenCanvasRenderingContext2D, layout: Layout) {
   const { lines, letters } = layout;

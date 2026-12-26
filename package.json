@@ -5,15 +5,17 @@
   "scripts": {
     "dev": "astro dev",
     "build": "astro build",
-    "preview": "astro preview",
+    "preview": "astro build && wrangler dev",
     "prepare": "vp config"
   },
   "dependencies": {
     "astro": "^7.5.3"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261223.1",
     "@types/node": "^24.19.5",
-    "vite-plus": "catalog:"
+    "vite-plus": "catalog:",
+    "wrangler": "^4.177.0"
   },
   "packageManager": "pnpm@12.30.1"
 }
