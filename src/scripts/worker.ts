@@ -3,7 +3,7 @@ import { loadMould } from "./mould";
 
 /** In CSS pixels. */
 const MEAL_SIZE = 9;
-const SCARE_SIZE = 170;
+const SCARE_SIZE = 80;
 
 export interface Request {
   layout: Layout;
