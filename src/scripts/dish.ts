@@ -124,6 +124,17 @@ export async function startDish(dish: HTMLElement) {
     update();
   });
 
+  /** Keeps the browser from claiming a finger that draws, except to zoom or scroll a tall page. */
+  function claimTouch() {
+    const { scrollHeight, clientHeight, style } = document.documentElement;
+    const scrolls = scrollHeight > clientHeight;
+    style.touchAction = still.matches ? "" : scrolls ? "pan-y pinch-zoom" : "pinch-zoom";
+  }
+  still.addEventListener("change", claimTouch);
+  const pageObserver = new ResizeObserver(claimTouch);
+  pageObserver.observe(dish);
+  pageObserver.observe(document.body);
+
   // The pointer leaves food behind, which the mould finds; a press scares everything nearby
   addEventListener("pointermove", (event) => {
     if (still.matches) return;
